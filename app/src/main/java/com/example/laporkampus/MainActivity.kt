@@ -33,6 +33,7 @@ import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import com.google.firebase.FirebaseApp
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.Query
@@ -76,6 +77,13 @@ class MainActivity : ComponentActivity() {
 fun Aplikasi() {
     val ctx = LocalContext.current
     val db = remember { FirebaseFirestore.getInstance() }
+    // Sesi admin dipisah agar login anonim pelapor (dan riwayat laporannya) tidak hilang
+    val appAdmin = remember {
+        FirebaseApp.getApps(ctx).firstOrNull { it.name == "admin" }
+            ?: FirebaseApp.initializeApp(ctx, FirebaseApp.getInstance().options, "admin")
+    }
+    val authAdmin = remember { FirebaseAuth.getInstance(appAdmin) }
+    val dbAdmin = remember { FirebaseFirestore.getInstance(appAdmin) }
     var layar by remember { mutableStateOf(Layar.BERANDA) }
     var dipilih by remember { mutableIntStateOf(0) }
     var uid by remember { mutableStateOf<String?>(null) }
@@ -107,13 +115,39 @@ fun Aplikasi() {
     // Semua laporan, hanya dipantau saat di halaman admin
     DisposableEffect(admin) {
         if (!admin) return@DisposableEffect onDispose {}
-        val r = db.collection("laporan").orderBy("waktu", Query.Direction.DESCENDING)
+        val r = dbAdmin.collection("laporan").orderBy("waktu", Query.Direction.DESCENDING)
             .addSnapshotListener { s, _ ->
                 s?.let { semua = it.documents.mapNotNull { d ->
                     d.toObject(Laporan::class.java)?.copy(id = d.id)
                 } }
             }
         onDispose { r.remove() }
+    }
+
+    // Keluar dari akun admin setiap kembali ke beranda
+    LaunchedEffect(layar) {
+        if (layar == Layar.BERANDA) {
+            authAdmin.signOut()
+            semua = emptyList()
+        }
+    }
+
+    fun masuk(email: String, sandi: String, selesai: () -> Unit) {
+        fun gagal(pesan: String) {
+            authAdmin.signOut()
+            selesai()
+            Toast.makeText(ctx, pesan, Toast.LENGTH_LONG).show()
+        }
+        authAdmin.signInWithEmailAndPassword(email.trim(), sandi)
+            .addOnSuccessListener { hasil ->
+                dbAdmin.collection("admins").document(hasil.user!!.uid).get()
+                    .addOnSuccessListener {
+                        if (!it.exists()) gagal("Akun ini bukan admin")
+                        else if (layar == Layar.LOGIN) { selesai(); layar = Layar.ADMIN }
+                    }
+                    .addOnFailureListener { gagal("Gagal memeriksa akun admin") }
+            }
+            .addOnFailureListener { gagal("Email atau kata sandi salah, atau koneksi bermasalah") }
     }
 
     fun kirim(judul: String, lokasi: String, kategori: String, desk: String, uri: Uri?) {
@@ -132,7 +166,7 @@ fun Aplikasi() {
             }
     }
     fun ubah(l: Laporan, status: String, catatan: String) {
-        db.collection("laporan").document(l.id)
+        dbAdmin.collection("laporan").document(l.id)
             .update(mapOf("status" to status, "catatan" to catatan))
     }
 
@@ -215,8 +249,12 @@ fun Aplikasi() {
                         OutlinedTextField(sandi, { sandi = it }, Modifier.fillMaxWidth(),
                             label = { Text("Kata sandi") }, singleLine = true,
                             visualTransformation = PasswordVisualTransformation())
-                        // Belum ada pengecekan akun (menyusul dengan Firebase Auth)
-                        Tombol("Masuk") { layar = Layar.ADMIN }
+                        var proses by remember { mutableStateOf(false) }
+                        Tombol(if (proses) "Memeriksa…" else "Masuk",
+                            !proses && email.isNotBlank() && sandi.isNotBlank()) {
+                            proses = true
+                            masuk(email, sandi) { proses = false }
+                        }
                     }
                     Layar.ADMIN -> {
                         val baru = semua.count { it.status == "Baru" }
