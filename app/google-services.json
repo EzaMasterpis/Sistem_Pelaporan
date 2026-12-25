@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "47548729787",
+    "project_id": "lapor-fasilitas-e0621",
+    "storage_bucket": "lapor-fasilitas-e0621.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:47548729787:android:4438bb5acb8256e4915c9e",
+        "android_client_info": {
+          "package_name": "com.example.laporkampus"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyB12Fpt4W3fiPPonPUWPo8IJ9jVaoBFhIY"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

@@ -1,31 +1,57 @@
 package com.example.laporkampus
 
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
 import android.os.Bundle
+import android.util.Base64
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.Query
+import java.io.ByteArrayOutputStream
 
 val Utama = Color(0xFF0F766E)
 val Aksen = Color(0xFFFDE68A)
 val Latar = Color(0xFFF6FAF9)
 
+// Ganti dengan kontak admin (nomor diawali 62, tanpa + atau spasi)
+const val WA_ADMIN = "6281234567890"
+const val EMAIL_ADMIN = "admin@example.com"
+
+// Semua field punya nilai awal agar bisa dibaca otomatis dari Firestore
 data class Laporan(
-    val judul: String, val lokasi: String, val kategori: String,
-    val deskripsi: String, val status: String = "Baru"
+    val id: String = "", val kode: String = "", val judul: String = "",
+    val lokasi: String = "", val kategori: String = "", val deskripsi: String = "",
+    val status: String = "Baru", val catatan: String = "",
+    val foto: String? = null, val pelaporUid: String = "", val waktu: Long = 0
 )
 
 enum class Layar { BERANDA, FORM, TERKIRIM, LOGIN, ADMIN, DETAIL, STATUS, KONTAK, PANDUAN }
@@ -48,18 +74,69 @@ class MainActivity : ComponentActivity() {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun Aplikasi() {
+    val ctx = LocalContext.current
+    val db = remember { FirebaseFirestore.getInstance() }
     var layar by remember { mutableStateOf(Layar.BERANDA) }
     var dipilih by remember { mutableIntStateOf(0) }
-    // Data contoh, nanti diganti data dari Firebase
-    val data = remember {
-        mutableStateListOf(
-            Laporan("AC tidak dingin", "Gedung A, R.203", "Elektronik", "AC menyala tapi tidak dingin."),
-            Laporan("Kursi patah", "Perpustakaan lt.2", "Furnitur", "Sandaran kursi lepas.", "Diproses")
+    var uid by remember { mutableStateOf<String?>(null) }
+    var milik by remember { mutableStateOf(listOf<Laporan>()) }
+    var semua by remember { mutableStateOf(listOf<Laporan>()) }
+    var kodeBaru by remember { mutableStateOf("") }
+    val admin = layar == Layar.ADMIN || layar == Layar.DETAIL
+
+    // Login anonim otomatis: pelapor tidak melihat layar login apa pun
+    LaunchedEffect(Unit) {
+        val auth = FirebaseAuth.getInstance()
+        auth.currentUser?.let { uid = it.uid } ?: auth.signInAnonymously()
+            .addOnSuccessListener { uid = it.user?.uid }
+            .addOnFailureListener {
+                Toast.makeText(ctx, "Gagal terhubung ke Firebase", Toast.LENGTH_LONG).show()
+            }
+    }
+    // Laporan milik perangkat ini
+    DisposableEffect(uid) {
+        val id = uid ?: return@DisposableEffect onDispose {}
+        val r = db.collection("laporan").whereEqualTo("pelaporUid", id)
+            .addSnapshotListener { s, _ ->
+                s?.let { milik = it.documents.mapNotNull { d ->
+                    d.toObject(Laporan::class.java)?.copy(id = d.id)
+                }.sortedByDescending { l -> l.waktu } }
+            }
+        onDispose { r.remove() }
+    }
+    // Semua laporan, hanya dipantau saat di halaman admin
+    DisposableEffect(admin) {
+        if (!admin) return@DisposableEffect onDispose {}
+        val r = db.collection("laporan").orderBy("waktu", Query.Direction.DESCENDING)
+            .addSnapshotListener { s, _ ->
+                s?.let { semua = it.documents.mapNotNull { d ->
+                    d.toObject(Laporan::class.java)?.copy(id = d.id)
+                } }
+            }
+        onDispose { r.remove() }
+    }
+
+    fun kirim(judul: String, lokasi: String, kategori: String, desk: String, uri: Uri?) {
+        val abjad = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+        val kode = "LPR-" + (1..4).map { abjad.random() }.joinToString("")
+        val data = hashMapOf(
+            "kode" to kode, "judul" to judul, "lokasi" to lokasi, "kategori" to kategori,
+            "deskripsi" to desk, "status" to "Baru", "catatan" to "",
+            "foto" to uri?.let { kompres(ctx, it) }, "pelaporUid" to uid,
+            "waktu" to System.currentTimeMillis()
         )
+        db.collection("laporan").add(data)
+            .addOnSuccessListener { kodeBaru = kode; layar = Layar.TERKIRIM }
+            .addOnFailureListener {
+                Toast.makeText(ctx, "Gagal mengirim laporan", Toast.LENGTH_LONG).show()
+            }
     }
-    val kembali = {
-        layar = if (layar == Layar.DETAIL) Layar.ADMIN else Layar.BERANDA
+    fun ubah(l: Laporan, status: String, catatan: String) {
+        db.collection("laporan").document(l.id)
+            .update(mapOf("status" to status, "catatan" to catatan))
     }
+
+    val kembali = { layar = if (layar == Layar.DETAIL) Layar.ADMIN else Layar.BERANDA }
     BackHandler(enabled = layar != Layar.BERANDA) { kembali() }
 
     Scaffold(topBar = {
@@ -104,24 +181,30 @@ fun Aplikasi() {
                     }
                     Layar.STATUS -> {
                         Text("Status laporan", style = MaterialTheme.typography.headlineSmall)
-                        data.forEach { KartuLaporan(it) }
+                        if (milik.isEmpty()) Text("Belum ada laporan dari perangkat ini.")
+                        milik.forEach { KartuLaporan(it) }
                     }
                     Layar.KONTAK -> {
+                        val uri = LocalUriHandler.current
                         Text("Hubungi admin", style = MaterialTheme.typography.headlineSmall)
                         Text("Bagian sarana dan prasarana, Senin–Jumat.")
-                        // Tombol belum berfungsi, kontak diisi nanti
-                        Tombol("Chat WhatsApp") {}
-                        OutlinedButton(onClick = {}, Modifier.fillMaxWidth()) { Text("Kirim email") }
+                        Tombol("Chat WhatsApp") {
+                            runCatching { uri.openUri("https://wa.me/$WA_ADMIN") }
+                        }
+                        OutlinedButton(onClick = {
+                            runCatching { uri.openUri("mailto:$EMAIL_ADMIN") }
+                        }, Modifier.fillMaxWidth()) { Text("Kirim email") }
                     }
                     Layar.PANDUAN -> {
                         Text("Cara melapor", style = MaterialTheme.typography.headlineSmall)
                         Text("1. Pilih Lapor kerusakan.\n2. Tambahkan foto.\n" +
                                 "3. Isi tempat dan rincian.\n4. Kirim, lalu pantau di Status laporan.")
                     }
-                    Layar.FORM -> FormLaporan { data.add(0, it); layar = Layar.TERKIRIM }
+                    Layar.FORM -> FormLaporan(uid != null, ::kirim)
                     Layar.TERKIRIM -> {
                         Text("Laporan terkirim", style = MaterialTheme.typography.headlineMedium)
-                        Text("Admin akan memeriksa kerusakan yang kamu laporkan.")
+                        Text("Kode laporanmu: $kodeBaru", fontWeight = FontWeight.Bold)
+                        Text("Sebutkan kode ini jika menghubungi admin.")
                         Tombol("Ke beranda") { layar = Layar.BERANDA }
                     }
                     Layar.LOGIN -> {
@@ -136,24 +219,29 @@ fun Aplikasi() {
                         Tombol("Masuk") { layar = Layar.ADMIN }
                     }
                     Layar.ADMIN -> {
-                        val baru = data.count { it.status == "Baru" }
+                        val baru = semua.count { it.status == "Baru" }
                         Surface(color = Aksen, shape = RoundedCornerShape(12.dp)) {
                             Text("🔔 $baru laporan baru", Modifier.fillMaxWidth().padding(16.dp),
                                 fontWeight = FontWeight.Bold)
                         }
-                        data.forEachIndexed { i, l ->
+                        semua.forEachIndexed { i, l ->
                             KartuLaporan(l) { dipilih = i; layar = Layar.DETAIL }
                         }
                     }
                     Layar.DETAIL -> {
-                        val l = data[dipilih]
-                        KotakFoto("Foto dari pelapor")
-                        Text(l.judul, style = MaterialTheme.typography.headlineSmall)
-                        Text("Lokasi: ${l.lokasi}\nKategori: ${l.kategori}\nStatus: ${l.status}")
-                        Text(l.deskripsi)
-                        Tombol("Tandai diproses") { data[dipilih] = l.copy(status = "Diproses") }
-                        OutlinedButton(onClick = { data[dipilih] = l.copy(status = "Selesai") },
-                            Modifier.fillMaxWidth()) { Text("Tandai selesai") }
+                        val l = semua.getOrNull(dipilih)
+                        if (l == null) Text("Memuat…") else {
+                            var catatan by remember(l.id) { mutableStateOf(l.catatan) }
+                            KotakFoto("Tidak ada foto", remember(l.foto) { dariBase64(l.foto) })
+                            Text("${l.kode} · ${l.judul}", style = MaterialTheme.typography.headlineSmall)
+                            Text("Lokasi: ${l.lokasi}\nKategori: ${l.kategori}\nStatus: ${l.status}")
+                            Text(l.deskripsi)
+                            OutlinedTextField(catatan, { catatan = it }, Modifier.fillMaxWidth(),
+                                label = { Text("Catatan untuk pelapor") }, minLines = 2)
+                            Tombol("Tandai diproses") { ubah(l, "Diproses", catatan) }
+                            OutlinedButton(onClick = { ubah(l, "Selesai", catatan) },
+                                Modifier.fillMaxWidth()) { Text("Tandai selesai / sudah diperbaiki") }
+                        }
                     }
                 }
             }
@@ -162,13 +250,20 @@ fun Aplikasi() {
 }
 
 @Composable
-fun FormLaporan(onKirim: (Laporan) -> Unit) {
+fun FormLaporan(siap: Boolean, onKirim: (String, String, String, String, Uri?) -> Unit) {
+    val ctx = LocalContext.current
     var judul by remember { mutableStateOf("") }
     var lokasi by remember { mutableStateOf("") }
     var deskripsi by remember { mutableStateOf("") }
     var kategori by remember { mutableStateOf("Elektronik") }
+    var foto by remember { mutableStateOf<Uri?>(null) }
+    var proses by remember { mutableStateOf(false) }
+    val pilih = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { foto = it }
+    val pratinjau = remember(foto) { foto?.let { muatBitmap(ctx, it, 400)?.asImageBitmap() } }
 
-    KotakFoto("📷 Tambah foto kerusakan")
+    KotakFoto("📷 Tambah foto kerusakan", pratinjau) {
+        pilih.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+    }
     Isian("Judul kerusakan", judul) { judul = it }
     Isian("Tempat (gedung, lantai, ruang)", lokasi) { lokasi = it }
     Text("Kategori")
@@ -180,9 +275,42 @@ fun FormLaporan(onKirim: (Laporan) -> Unit) {
     }
     OutlinedTextField(deskripsi, { deskripsi = it }, Modifier.fillMaxWidth(),
         label = { Text("Rincian kerusakan") }, minLines = 4)
-    Tombol("Kirim laporan", judul.isNotBlank() && lokasi.isNotBlank()) {
-        onKirim(Laporan(judul, lokasi, kategori, deskripsi))
+    Tombol(if (proses) "Mengirim…" else "Kirim laporan",
+        siap && !proses && judul.isNotBlank() && lokasi.isNotBlank()) {
+        proses = true
+        onKirim(judul, lokasi, kategori, deskripsi, foto)
     }
+}
+
+// Baca gambar dengan ukuran diperkecil agar hemat memori
+fun muatBitmap(ctx: Context, uri: Uri, sisi: Int): Bitmap? = runCatching {
+    val batas = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    ctx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, batas) }
+    var n = 1
+    while (batas.outWidth / n > sisi * 2 || batas.outHeight / n > sisi * 2) n *= 2
+    ctx.contentResolver.openInputStream(uri)?.use {
+        BitmapFactory.decodeStream(it, null, BitmapFactory.Options().apply { inSampleSize = n })
+    }
+}.getOrNull()
+
+// Foto dikecilkan (maks 800 px, JPEG) lalu jadi teks agar muat di dokumen Firestore (maks 1 MB)
+fun kompres(ctx: Context, uri: Uri): String? {
+    val b = muatBitmap(ctx, uri, 800) ?: return null
+    val maks = maxOf(b.width, b.height)
+    val k = if (maks > 800) {
+        val r = 800f / maks
+        Bitmap.createScaledBitmap(b, (b.width * r).toInt(), (b.height * r).toInt(), true)
+    } else b
+    val out = ByteArrayOutputStream()
+    k.compress(Bitmap.CompressFormat.JPEG, 60, out)
+    return Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+}
+
+fun dariBase64(s: String?): ImageBitmap? = s?.let {
+    runCatching {
+        val b = Base64.decode(it, Base64.NO_WRAP)
+        BitmapFactory.decodeByteArray(b, 0, b.size).asImageBitmap()
+    }.getOrNull()
 }
 
 @Composable
@@ -196,13 +324,19 @@ fun Tombol(teks: String, aktif: Boolean = true, klik: () -> Unit) =
         shape = RoundedCornerShape(12.dp)) { Text(teks) }
 
 @Composable
-fun KotakFoto(teks: String) =
+fun KotakFoto(teks: String, gambar: ImageBitmap? = null, klik: () -> Unit = {}) {
+    val bentuk = RoundedCornerShape(12.dp)
     Box(
-        Modifier.fillMaxWidth().height(160.dp)
-            .background(Color.White, RoundedCornerShape(12.dp))
-            .border(2.dp, Utama.copy(alpha = 0.4f), RoundedCornerShape(12.dp)),
+        Modifier.fillMaxWidth().height(160.dp).clip(bentuk)
+            .background(Color.White).border(2.dp, Utama.copy(alpha = 0.4f), bentuk)
+            .clickable(onClick = klik),
         contentAlignment = Alignment.Center
-    ) { Text(teks) }
+    ) {
+        if (gambar != null) Image(gambar, null, Modifier.fillMaxSize(),
+            contentScale = ContentScale.Crop)
+        else Text(teks)
+    }
+}
 
 @Composable
 fun MenuProfil(onAdmin: () -> Unit) {
@@ -210,7 +344,6 @@ fun MenuProfil(onAdmin: () -> Unit) {
     var info by remember { mutableStateOf(false) }
     Box {
         IconButton(onClick = { buka = true }) {
-            // Ikon profil digambar sendiri, tanpa library tambahan
             Canvas(Modifier.size(32.dp).background(Aksen, CircleShape)) {
                 val w = size.width
                 drawCircle(Utama, w * 0.17f, Offset(w / 2, w * 0.38f))
@@ -252,8 +385,10 @@ fun KartuLaporan(l: Laporan, klik: () -> Unit = {}) =
     Card(Modifier.fillMaxWidth().clickable(onClick = klik),
         colors = CardDefaults.cardColors(containerColor = Color.White)) {
         Column(Modifier.padding(16.dp)) {
+            Text(l.kode, color = Utama, style = MaterialTheme.typography.labelLarge)
             Text(l.judul, fontWeight = FontWeight.Bold)
             Text(l.lokasi)
             Text(l.status, color = Utama, style = MaterialTheme.typography.labelLarge)
+            if (l.catatan.isNotBlank()) Text("Admin: ${l.catatan}")
         }
     }
